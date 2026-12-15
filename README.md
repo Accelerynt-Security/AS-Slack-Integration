@@ -95,7 +95,7 @@ Choose a name for the secret, such as "**slack-bot-token**", and enter the Slack
 This single deployment creates the Microsoft Sentinel and Key Vault API connections, the Logic App, and the required role assignment. Both API connections authenticate with the Logic App's managed identity, so no connections need to be authorized after deployment.
 
 [![Deploy to Azure](https://aka.ms/deploytoazurebutton)](https://portal.azure.com/#create/Microsoft.Template/uri/https%3A%2F%2Fraw.githubusercontent.com%2FAccelerynt-Security%2FAS-Slack-Integration%2Fmain%2Fazuredeploy.json)
-[![Deploy to Azure Gov](https://aka.ms/https://aka.ms/deploytoazuregovernbutton)](https://portal.azure.us/#create/Microsoft.Template/uri/https%3A%2F%2Fraw.githubusercontent.com%2FAccelerynt-Security%2FAS-Slack-Integration%2Fmain%2Fazuredeploy.json)
+[![Deploy to Azure Gov](https://aka.ms/deploytoazuregovernbutton)](https://portal.azure.us/#create/Microsoft.Template/uri/https%3A%2F%2Fraw.githubusercontent.com%2FAccelerynt-Security%2FAS-Slack-Integration%2Fmain%2Fazuredeploy.json)
 
 Click the "**Deploy to Azure**" button and it will bring you to the custom deployment template.
 
