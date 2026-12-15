@@ -2,159 +2,191 @@
     "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#",
     "contentVersion": "1.0.0.0",
     "metadata": {
-        "comments": "This playbook is intended to be run from a Microsoft Sentinel Incident. It will generate a post in a Slack channel you specify with the Microsoft Sentinel Incident and entity information.",
-        "author": "Accelerynt"
+        "title": "AS-Slack-Integration",
+        "description": "This playbook is intended to be run from a Microsoft Sentinel incident. It will post a message to the Slack channel you specify containing the incident title, description, severity, and related entity information. This single template deploys the Microsoft Sentinel and Key Vault API connections, the Logic App, and the required Key Vault role assignment.",
+        "prerequisites": [
+            "1. A Slack app with a bot token (chat:write scope) that has been added to the target channel",
+            "2. A Key Vault in the same subscription using the Azure RBAC permission model, with a secret containing the Slack bot token",
+            "3. The ID of the Slack channel that messages will be posted to"
+        ],
+        "postDeployment": [
+            "1. Allow up to 10 minutes for the Key Vault role assignment to propagate",
+            "2. Enable the Logic App (deployed in Disabled state)",
+            "3. Attach the playbook to a Microsoft Sentinel automation rule"
+        ],
+        "lastUpdateTime": "2026-11-23T00:00:00.000Z",
+        "support": {
+            "tier": "partner"
+        },
+        "author": {
+            "name": "Accelerynt"
+        }
     },
     "parameters": {
         "PlaybookName": {
+            "type": "string",
             "defaultValue": "AS-Slack-Integration",
-            "type": "String"
+            "metadata": {
+                "description": "Name of the Logic App"
+            }
         },
-        "OAuthToken": {
-            "type": "SecureString"
+        "KeyVaultName": {
+            "type": "string",
+            "metadata": {
+                "description": "Name of the Key Vault containing the Slack bot token"
+            }
+        },
+        "KeyVaultResourceGroup": {
+            "type": "string",
+            "metadata": {
+                "description": "Resource group containing the Key Vault"
+            }
+        },
+        "KeyVaultSecretName": {
+            "type": "string",
+            "defaultValue": "slack-bot-token",
+            "metadata": {
+                "description": "Name of the Key Vault secret containing the Slack bot token"
+            }
         },
         "ChannelId": {
-            "type": "String"
+            "type": "securestring",
+            "metadata": {
+                "description": "ID of the Slack channel that incident messages will be posted to (e.g., C0123ABCDEF). Can be changed later by editing the ChannelId variable in the Initialize_Variables action of the Logic App."
+            }
         }
     },
     "variables": {
-        "azuresentinel": "[concat('azuresentinel-', parameters('PlaybookName'))]"
+        "sentinelConnectionName": "[concat('azuresentinel-', parameters('PlaybookName'))]",
+        "keyVaultConnectionName": "[concat('keyvault-', parameters('PlaybookName'))]",
+        "keyVaultRoleDefinitionId": "[subscriptionResourceId('Microsoft.Authorization/roleDefinitions', '4633458b-17de-408a-b874-0445c86b69e6')]",
+        "kvRoleAssignmentDeploymentName": "[concat('kv-role-', uniqueString(parameters('PlaybookName'), parameters('KeyVaultName'), resourceGroup().id))]"
     },
     "resources": [
         {
             "type": "Microsoft.Web/connections",
             "apiVersion": "2016-06-01",
-            "name": "[variables('azuresentinel')]",
+            "name": "[variables('sentinelConnectionName')]",
             "location": "[resourceGroup().location]",
+            "kind": "V1",
             "properties": {
-                "displayName": "[parameters('PlaybookName')]",
-                "customParameterValues": {
-                },
+                "displayName": "[variables('sentinelConnectionName')]",
+                "parameterValueType": "Alternative",
                 "api": {
                     "id": "[concat('/subscriptions/', subscription().subscriptionId, '/providers/Microsoft.Web/locations/', resourceGroup().location, '/managedApis/azuresentinel')]"
                 }
             }
         },
         {
+            "type": "Microsoft.Web/connections",
+            "apiVersion": "2016-06-01",
+            "name": "[variables('keyVaultConnectionName')]",
+            "location": "[resourceGroup().location]",
+            "kind": "V1",
+            "properties": {
+                "displayName": "[variables('keyVaultConnectionName')]",
+                "parameterValueType": "Alternative",
+                "alternativeParameterValues": {
+                    "vaultName": "[parameters('KeyVaultName')]"
+                },
+                "api": {
+                    "id": "[concat('/subscriptions/', subscription().subscriptionId, '/providers/Microsoft.Web/locations/', resourceGroup().location, '/managedApis/keyvault')]"
+                }
+            }
+        },
+        {
             "type": "Microsoft.Logic/workflows",
-            "apiVersion": "2017-07-01",
+            "apiVersion": "2019-05-01",
             "name": "[parameters('PlaybookName')]",
             "location": "[resourceGroup().location]",
+            "identity": {
+                "type": "SystemAssigned"
+            },
             "dependsOn": [
-                "[resourceId('Microsoft.Web/connections', variables('azuresentinel'))]"
+                "[resourceId('Microsoft.Web/connections', variables('sentinelConnectionName'))]",
+                "[resourceId('Microsoft.Web/connections', variables('keyVaultConnectionName'))]"
             ],
             "properties": {
-                "state": "Enabled",
+                "state": "Disabled",
                 "definition": {
                     "$schema": "https://schema.management.azure.com/providers/Microsoft.Logic/schemas/2016-06-01/workflowdefinition.json#",
                     "contentVersion": "1.0.0.0",
                     "parameters": {
                         "$connections": {
-                            "defaultValue": {},
-                            "type": "Object"
+                            "type": "Object",
+                            "defaultValue": {}
                         }
                     },
                     "triggers": {
                         "Microsoft_Sentinel_incident": {
                             "type": "ApiConnectionWebhook",
                             "inputs": {
-                                "body": {
-                                    "callback_url": "@{listCallbackUrl()}"
-                                },
                                 "host": {
                                     "connection": {
                                         "name": "@parameters('$connections')['azuresentinel']['connectionId']"
                                     }
+                                },
+                                "body": {
+                                    "callback_url": "@{listCallbackUrl()}"
                                 },
                                 "path": "/incident-creation"
                             }
                         }
                     },
                     "actions": {
-                        "Condition_-_Check_and_Set_Severity_Icon": {
-                            "actions": {
-                                "Set_Severity_-_Red_Flag": {
-                                    "runAfter": {},
-                                    "type": "SetVariable",
-                                    "inputs": {
+                        "Initialize_Variables": {
+                            "type": "InitializeVariable",
+                            "inputs": {
+                                "variables": [
+                                    {
+                                        "name": "ChannelId",
+                                        "type": "string",
+                                        "value": "[parameters('ChannelId')]"
+                                    },
+                                    {
                                         "name": "Severity Icon",
-                                        "value": "https://th.bing.com/th/id/R.459b59aaeee9499c277f4a4c4a9d7a0f?rik=OFurNgKeq6sI6g&riu=http%3a%2f%2fwww.clipartbest.com%2fcliparts%2fRTd%2fLyK%2fRTdLyKxLc.png&ehk=6YaxK09DcKUp9KQ9oi04N8N7NY8aH8zR%2blZXn5gXZOE%3d&risl=&pid=ImgRaw&r=0"
+                                        "type": "string",
+                                        "value": ""
+                                    },
+                                    {
+                                        "name": "Description",
+                                        "type": "string"
+                                    },
+                                    {
+                                        "name": "Entities",
+                                        "type": "string"
                                     }
-                                }
+                                ]
+                            },
+                            "runAfter": {}
+                        },
+                        "Get_secret": {
+                            "type": "ApiConnection",
+                            "inputs": {
+                                "host": {
+                                    "connection": {
+                                        "name": "@parameters('$connections')['keyvault']['connectionId']"
+                                    }
+                                },
+                                "method": "get",
+                                "path": "[concat('/secrets/@{encodeURIComponent(''', parameters('KeyVaultSecretName'), ''')}/value')]"
                             },
                             "runAfter": {
-                                "Initialize_Variable_-_Severity_Icon": [
+                                "Initialize_Variables": [
                                     "Succeeded"
                                 ]
                             },
-                            "else": {
-                                "actions": {
-                                    "Condition_2": {
-                                        "actions": {
-                                            "Set_Severity_-_Orange_Flag": {
-                                                "runAfter": {},
-                                                "type": "SetVariable",
-                                                "inputs": {
-                                                    "name": "Severity Icon",
-                                                    "value": "https://th.bing.com/th/id/OIP.0-yuIkLqsN5RAHpDzU6VkQHaHa?pid=ImgDet&rs=1"
-                                                }
-                                            }
-                                        },
-                                        "runAfter": {},
-                                        "else": {
-                                            "actions": {
-                                                "Condition": {
-                                                    "actions": {
-                                                        "Set_Severity_-_Yellow_Flag": {
-                                                            "runAfter": {},
-                                                            "type": "SetVariable",
-                                                            "inputs": {
-                                                                "name": "Severity Icon",
-                                                                "value": "https://th.bing.com/th/id/OIP.DWrmvCvISdO8iH7v7Z7jBgHaHa?pid=ImgDet&rs=1"
-                                                            }
-                                                        }
-                                                    },
-                                                    "runAfter": {},
-                                                    "else": {
-                                                        "actions": {
-                                                            "Set_Severity_-_Grey_Flag": {
-                                                                "runAfter": {},
-                                                                "type": "SetVariable",
-                                                                "inputs": {
-                                                                    "name": "Severity Icon",
-                                                                    "value": "https://th.bing.com/th/id/OIP.PAq1OwxsKw2sdSawoO6jvAAAAA?pid=ImgDet&rs=1"
-                                                                }
-                                                            }
-                                                        }
-                                                    },
-                                                    "expression": {
-                                                        "and": [
-                                                            {
-                                                                "equals": [
-                                                                    "@triggerBody()?['object']?['properties']?['severity']",
-                                                                    "Low"
-                                                                ]
-                                                            }
-                                                        ]
-                                                    },
-                                                    "type": "If"
-                                                }
-                                            }
-                                        },
-                                        "expression": {
-                                            "and": [
-                                                {
-                                                    "equals": [
-                                                        "@triggerBody()?['object']?['properties']?['severity']",
-                                                        "Medium"
-                                                    ]
-                                                }
-                                            ]
-                                        },
-                                        "type": "If"
-                                    }
+                            "runtimeConfiguration": {
+                                "secureData": {
+                                    "properties": [
+                                        "inputs",
+                                        "outputs"
+                                    ]
                                 }
-                            },
+                            }
+                        },
+                        "Condition_-_Check_and_Set_Severity_Icon": {
+                            "type": "If",
                             "expression": {
                                 "and": [
                                     {
@@ -165,36 +197,92 @@
                                     }
                                 ]
                             },
-                            "type": "If"
-                        },
-                        "Condition_-_Check_if_Description_Exists": {
                             "actions": {
-                                "Set_Variable_-_Format_Description": {
-                                    "runAfter": {},
+                                "Set_Severity_-_Red_Flag": {
                                     "type": "SetVariable",
                                     "inputs": {
-                                        "name": "Description",
-                                        "value": "@{replace(triggerBody()?['object']?['properties']?['description'], '\n', '')}"
+                                        "name": "Severity Icon",
+                                        "value": "https://th.bing.com/th/id/R.459b59aaeee9499c277f4a4c4a9d7a0f?rik=OFurNgKeq6sI6g&riu=http%3a%2f%2fwww.clipartbest.com%2fcliparts%2fRTd%2fLyK%2fRTdLyKxLc.png&ehk=6YaxK09DcKUp9KQ9oi04N8N7NY8aH8zR%2blZXn5gXZOE%3d&risl=&pid=ImgRaw&r=0"
+                                    },
+                                    "runAfter": {}
+                                }
+                            },
+                            "else": {
+                                "actions": {
+                                    "Condition_2": {
+                                        "type": "If",
+                                        "expression": {
+                                            "and": [
+                                                {
+                                                    "equals": [
+                                                        "@triggerBody()?['object']?['properties']?['severity']",
+                                                        "Medium"
+                                                    ]
+                                                }
+                                            ]
+                                        },
+                                        "actions": {
+                                            "Set_Severity_-_Orange_Flag": {
+                                                "type": "SetVariable",
+                                                "inputs": {
+                                                    "name": "Severity Icon",
+                                                    "value": "https://th.bing.com/th/id/OIP.0-yuIkLqsN5RAHpDzU6VkQHaHa?pid=ImgDet&rs=1"
+                                                },
+                                                "runAfter": {}
+                                            }
+                                        },
+                                        "else": {
+                                            "actions": {
+                                                "Condition": {
+                                                    "type": "If",
+                                                    "expression": {
+                                                        "and": [
+                                                            {
+                                                                "equals": [
+                                                                    "@triggerBody()?['object']?['properties']?['severity']",
+                                                                    "Low"
+                                                                ]
+                                                            }
+                                                        ]
+                                                    },
+                                                    "actions": {
+                                                        "Set_Severity_-_Yellow_Flag": {
+                                                            "type": "SetVariable",
+                                                            "inputs": {
+                                                                "name": "Severity Icon",
+                                                                "value": "https://th.bing.com/th/id/OIP.DWrmvCvISdO8iH7v7Z7jBgHaHa?pid=ImgDet&rs=1"
+                                                            },
+                                                            "runAfter": {}
+                                                        }
+                                                    },
+                                                    "else": {
+                                                        "actions": {
+                                                            "Set_Severity_-_Grey_Flag": {
+                                                                "type": "SetVariable",
+                                                                "inputs": {
+                                                                    "name": "Severity Icon",
+                                                                    "value": "https://th.bing.com/th/id/OIP.PAq1OwxsKw2sdSawoO6jvAAAAA?pid=ImgDet&rs=1"
+                                                                },
+                                                                "runAfter": {}
+                                                            }
+                                                        }
+                                                    },
+                                                    "runAfter": {}
+                                                }
+                                            }
+                                        },
+                                        "runAfter": {}
                                     }
                                 }
                             },
                             "runAfter": {
-                                "Initialize_Variable_-_Description": [
+                                "Get_secret": [
                                     "Succeeded"
                                 ]
-                            },
-                            "else": {
-                                "actions": {
-                                    "Set_Variable_-_No_Description": {
-                                        "runAfter": {},
-                                        "type": "SetVariable",
-                                        "inputs": {
-                                            "name": "Description",
-                                            "value": "No Description"
-                                        }
-                                    }
-                                }
-                            },
+                            }
+                        },
+                        "Condition_-_Check_if_Description_Exists": {
+                            "type": "If",
                             "expression": {
                                 "and": [
                                     {
@@ -207,57 +295,103 @@
                                     }
                                 ]
                             },
-                            "type": "If"
-                        },
-                        "Condition_-_Check_if_Entities_Exist": {
                             "actions": {
-                                "Set_Variable_-_No_Entities": {
-                                    "runAfter": {},
+                                "Set_Variable_-_Format_Description": {
                                     "type": "SetVariable",
                                     "inputs": {
-                                        "name": "Entities",
-                                        "value": "No Entities"
+                                        "name": "Description",
+                                        "value": "@{replace(triggerBody()?['object']?['properties']?['description'], '\n', '')}"
+                                    },
+                                    "runAfter": {}
+                                }
+                            },
+                            "else": {
+                                "actions": {
+                                    "Set_Variable_-_No_Description": {
+                                        "type": "SetVariable",
+                                        "inputs": {
+                                            "name": "Description",
+                                            "value": "No Description"
+                                        },
+                                        "runAfter": {}
                                     }
                                 }
                             },
                             "runAfter": {
-                                "Initialize_Variable_-_Entities": [
+                                "Condition_-_Check_and_Set_Severity_Icon": [
                                     "Succeeded"
                                 ]
+                            }
+                        },
+                        "Condition_-_Check_if_Entities_Exist": {
+                            "type": "If",
+                            "expression": {
+                                "and": [
+                                    {
+                                        "equals": [
+                                            "@length(coalesce(triggerBody()?['object']?['properties']?['relatedEntities'], json('[]')))",
+                                            0
+                                        ]
+                                    }
+                                ]
+                            },
+                            "actions": {
+                                "Set_Variable_-_No_Entities": {
+                                    "type": "SetVariable",
+                                    "inputs": {
+                                        "name": "Entities",
+                                        "value": "No Entities"
+                                    },
+                                    "runAfter": {}
+                                }
                             },
                             "else": {
                                 "actions": {
                                     "For_Each_-_Entities": {
-                                        "foreach": "@triggerBody()?['object']?['properties']?['relatedEntities']",
+                                        "type": "Foreach",
+                                        "foreach": "@coalesce(triggerBody()?['object']?['properties']?['relatedEntities'], json('[]'))",
                                         "actions": {
                                             "Condition_-_Check_if_IP": {
+                                                "type": "If",
+                                                "expression": {
+                                                    "and": [
+                                                        {
+                                                            "equals": [
+                                                                "@items('For_Each_-_Entities')?['kind']",
+                                                                "Ip"
+                                                            ]
+                                                        }
+                                                    ]
+                                                },
                                                 "actions": {
                                                     "Append_IP_Info_to_Entities_String_Variable": {
-                                                        "runAfter": {
-                                                            "Parse_JSON_-_IP_Info": [
-                                                                "Succeeded"
-                                                            ]
-                                                        },
                                                         "type": "AppendToStringVariable",
                                                         "inputs": {
                                                             "name": "Entities",
                                                             "value": ">Kind: *@{items('For_Each_-_Entities')?['kind']}*    Name: *@{items('For_Each_-_Entities')?['properties']?['friendlyName']}*    ISP: *@{body('Parse_JSON_-_IP_Info')?['isp']}*    Country: *@{body('Parse_JSON_-_IP_Info')?['country']}*\n"
+                                                        },
+                                                        "runAfter": {
+                                                            "Parse_JSON_-_IP_Info": [
+                                                                "Succeeded"
+                                                            ]
                                                         }
                                                     },
                                                     "HTTP_-_Get_IP_Info": {
-                                                        "runAfter": {},
                                                         "type": "Http",
                                                         "inputs": {
+                                                            "uri": "http://ip-api.com/json/@{items('For_Each_-_Entities')?['properties']?['friendlyName']}",
                                                             "method": "POST",
-                                                            "uri": "http://ip-api.com/json/@{items('For_Each_-_Entities')?['properties']?['friendlyName']}"
-                                                        }
+                                                            "retryPolicy": {
+                                                                "type": "exponential",
+                                                                "count": 3,
+                                                                "interval": "PT10S",
+                                                                "minimumInterval": "PT10S",
+                                                                "maximumInterval": "PT1M"
+                                                            }
+                                                        },
+                                                        "runAfter": {}
                                                     },
                                                     "Parse_JSON_-_IP_Info": {
-                                                        "runAfter": {
-                                                            "HTTP_-_Get_IP_Info": [
-                                                                "Succeeded"
-                                                            ]
-                                                        },
                                                         "type": "ParseJson",
                                                         "inputs": {
                                                             "content": "@body('HTTP_-_Get_IP_Info')",
@@ -308,60 +442,48 @@
                                                                 },
                                                                 "type": "object"
                                                             }
+                                                        },
+                                                        "runAfter": {
+                                                            "HTTP_-_Get_IP_Info": [
+                                                                "Succeeded"
+                                                            ]
                                                         }
                                                     }
                                                 },
-                                                "runAfter": {},
                                                 "else": {
                                                     "actions": {
                                                         "Append_Entity_Info_to_Entities_String_Variable": {
-                                                            "runAfter": {},
                                                             "type": "AppendToStringVariable",
                                                             "inputs": {
                                                                 "name": "Entities",
                                                                 "value": ">Kind:* @{items('For_Each_-_Entities')?['kind']}*    Name: *@{items('For_Each_-_Entities')?['properties']?['friendlyName']}*\n\n"
-                                                            }
+                                                            },
+                                                            "runAfter": {}
                                                         }
                                                     }
                                                 },
-                                                "expression": {
-                                                    "and": [
-                                                        {
-                                                            "equals": [
-                                                                "@items('For_Each_-_Entities')?['kind']",
-                                                                "Ip"
-                                                            ]
-                                                        }
-                                                    ]
-                                                },
-                                                "type": "If"
+                                                "runAfter": {}
                                             }
                                         },
-                                        "runAfter": {},
-                                        "type": "Foreach"
+                                        "runAfter": {}
                                     }
                                 }
                             },
-                            "expression": {
-                                "and": [
-                                    {
-                                        "equals": [
-                                            "@length(triggerBody()?['object']?['properties']?['relatedEntities'])",
-                                            0
-                                        ]
-                                    }
-                                ]
-                            },
-                            "type": "If"
-                        },
-                        "HTTP_-_Post_Slack_Message": {
                             "runAfter": {
-                                "Condition_-_Check_if_Entities_Exist": [
+                                "Condition_-_Check_if_Description_Exists": [
                                     "Succeeded"
                                 ]
-                            },
+                            }
+                        },
+                        "HTTP_-_Post_Slack_Message": {
                             "type": "Http",
                             "inputs": {
+                                "uri": "https://slack.com/api/chat.postMessage",
+                                "method": "POST",
+                                "headers": {
+                                    "Authorization": "Bearer @{body('Get_secret')?['value']}",
+                                    "Content-type": "application/json; charset=utf-8"
+                                },
                                 "body": {
                                     "blocks": [
                                         {
@@ -394,60 +516,28 @@
                                             "type": "divider"
                                         }
                                     ],
-                                    "channel": "[parameters('ChannelId')]"
+                                    "channel": "@variables('ChannelId')"
                                 },
-                                "headers": {
-                                    "Authorization": "[concat('Bearer ', parameters('OAuthToken'))]",
-                                    "Content-type": "application/json; charset=utf-8"
-                                },
-                                "method": "POST",
-                                "uri": "https://slack.com/api/chat.postMessage"
-                            }
-                        },
-                        "Initialize_Variable_-_Description": {
+                                "retryPolicy": {
+                                    "type": "exponential",
+                                    "count": 3,
+                                    "interval": "PT10S",
+                                    "minimumInterval": "PT10S",
+                                    "maximumInterval": "PT1M"
+                                }
+                            },
                             "runAfter": {
-                                "Condition_-_Check_and_Set_Severity_Icon": [
+                                "Condition_-_Check_if_Entities_Exist": [
                                     "Succeeded"
                                 ]
                             },
-                            "type": "InitializeVariable",
-                            "inputs": {
-                                "variables": [
-                                    {
-                                        "name": "Description",
-                                        "type": "string"
-                                    }
-                                ]
+                            "runtimeConfiguration": {
+                                "secureData": {
+                                    "properties": [
+                                        "inputs"
+                                    ]
+                                }
                             }
-                        },
-                        "Initialize_Variable_-_Entities": {
-                            "runAfter": {
-                                "Condition_-_Check_if_Description_Exists": [
-                                    "Succeeded"
-                                ]
-                            },
-                            "type": "InitializeVariable",
-                            "inputs": {
-                                "variables": [
-                                    {
-                                        "name": "Entities",
-                                        "type": "string"
-                                    }
-                                ]
-                            }
-                        },
-                        "Initialize_Variable_-_Severity_Icon": {
-                            "inputs": {
-                                "variables": [
-                                    {
-                                        "name": "Severity Icon",
-                                        "type": "string",
-                                        "value": ""
-                                    }
-                                ]
-                            },
-                            "runAfter": {},
-                            "type": "InitializeVariable"
                         }
                     },
                     "outputs": {}
@@ -456,12 +546,80 @@
                     "$connections": {
                         "value": {
                             "azuresentinel": {
-                                "connectionId": "[resourceId('Microsoft.Web/connections', variables('azuresentinel'))]",
-                                "connectionName": "[variables('azuresentinel')]",
-                                "id": "[concat('/subscriptions/', subscription().subscriptionId,'/providers/Microsoft.Web/locations/', resourceGroup().location, '/managedApis/azuresentinel')]"
+                                "id": "[concat('/subscriptions/', subscription().subscriptionId, '/providers/Microsoft.Web/locations/', resourceGroup().location, '/managedApis/azuresentinel')]",
+                                "connectionId": "[resourceId('Microsoft.Web/connections', variables('sentinelConnectionName'))]",
+                                "connectionName": "[variables('sentinelConnectionName')]",
+                                "connectionProperties": {
+                                    "authentication": {
+                                        "type": "ManagedServiceIdentity"
+                                    }
+                                }
+                            },
+                            "keyvault": {
+                                "id": "[concat('/subscriptions/', subscription().subscriptionId, '/providers/Microsoft.Web/locations/', resourceGroup().location, '/managedApis/keyvault')]",
+                                "connectionId": "[resourceId('Microsoft.Web/connections', variables('keyVaultConnectionName'))]",
+                                "connectionName": "[variables('keyVaultConnectionName')]",
+                                "connectionProperties": {
+                                    "authentication": {
+                                        "type": "ManagedServiceIdentity"
+                                    }
+                                }
                             }
                         }
                     }
+                }
+            }
+        },
+        {
+            "type": "Microsoft.Resources/deployments",
+            "apiVersion": "2021-04-01",
+            "name": "[variables('kvRoleAssignmentDeploymentName')]",
+            "resourceGroup": "[parameters('KeyVaultResourceGroup')]",
+            "dependsOn": [
+                "[resourceId('Microsoft.Logic/workflows', parameters('PlaybookName'))]"
+            ],
+            "properties": {
+                "mode": "Incremental",
+                "expressionEvaluationOptions": {
+                    "scope": "inner"
+                },
+                "parameters": {
+                    "KeyVaultName": {
+                        "value": "[parameters('KeyVaultName')]"
+                    },
+                    "PrincipalId": {
+                        "value": "[reference(resourceId('Microsoft.Logic/workflows', parameters('PlaybookName')), '2019-05-01', 'Full').identity.principalId]"
+                    },
+                    "RoleDefinitionId": {
+                        "value": "[variables('keyVaultRoleDefinitionId')]"
+                    }
+                },
+                "template": {
+                    "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#",
+                    "contentVersion": "1.0.0.0",
+                    "parameters": {
+                        "KeyVaultName": {
+                            "type": "string"
+                        },
+                        "PrincipalId": {
+                            "type": "string"
+                        },
+                        "RoleDefinitionId": {
+                            "type": "string"
+                        }
+                    },
+                    "resources": [
+                        {
+                            "type": "Microsoft.KeyVault/vaults/providers/roleAssignments",
+                            "apiVersion": "2022-04-01",
+                            "name": "[concat(parameters('KeyVaultName'), '/Microsoft.Authorization/', guid(resourceId('Microsoft.KeyVault/vaults', parameters('KeyVaultName')), parameters('PrincipalId'), parameters('RoleDefinitionId')))]",
+                            "properties": {
+                                "roleDefinitionId": "[parameters('RoleDefinitionId')]",
+                                "principalId": "[parameters('PrincipalId')]",
+                                "principalType": "ServicePrincipal"
+                            }
+                        }
+                    ]
                 }
             }
         }
